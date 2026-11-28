@@ -463,10 +463,6 @@ fillTailWithOtherForMaskScenario(Value other, Value localMem,
 }
 
 
-// [TAIL-FILL-DYN] Eligibility for the dynamic-prefix relaxation: rank-1
-// static-shaped buffer with int/float elements whose size divides 32B. The
-// last dim of mstate.dims may be a runtime SSA value; prefix-from-zero is
-// checked by the caller.
 // [P3] Compile-time full-tile detection: if the SOURCE tensor's last dim
 // (N_COLS) is a compile-time constant AND is divisible by the padded
 // buffer's last dim (BLOCK), every strip is provably full (V == P).
@@ -542,18 +538,51 @@ static bool tailFillRatioAllows(Value mask, int64_t padded) {
   return vTail * 100 >= padded * 55; // V/P >= 0.55
 }
 
-static bool dynamicTailFillEligible(Value localMem) {
+// [TAIL-FILL-DYN] Eligibility for the dynamic-prefix relaxation: a
+// static-shaped buffer with int/float elements whose size divides 32B.
+// Rank-N is allowed when only the LAST dim can be clipped: every leading
+// dim must statically cover its full buffer extent (maskDim[d] equals the
+// dim size), so the copy region and the three segments stay column-shaped
+// and the last-dim tail emitter is valid verbatim. The last dim of
+// maskDim may be a runtime SSA value; prefix-from-zero is checked by the
+// caller.
+static bool dynamicTailFillEligible(Value localMem,
+                                    ArrayRef<OpFoldResult> maskDim) {
   auto memRefType = dyn_cast<MemRefType>(localMem.getType());
   if (!memRefType || !memRefType.hasStaticShape())
     return false;
-  if (memRefType.getRank() != 1)
+  if (memRefType.getRank() < 1)
     return false;
+  if (maskDim.size() != static_cast<size_t>(memRefType.getRank()))
+    return false;
+  // [F1a] Only the last dim may be clipped: leading dims must be
+  // statically full so the segment subviews extend them verbatim.
+  for (unsigned d = 0; d + 1 < static_cast<unsigned>(memRefType.getRank());
+       ++d) {
+    auto v = getConstantIntValue(maskDim[d]);
+    if (!v || *v != memRefType.getDimSize(d))
+      return false;
+  }
   auto elemTy = memRefType.getElementType();
   if (!elemTy.isIntOrFloat())
     return false;
   unsigned bits = elemTy.getIntOrFloatBitWidth();
   if (bits == 0 || (32 * 8) % bits != 0)
     return false;
+  // [F1a] Row-alignment guard: a multi-dim segment's per-row runs stay
+  // 32B-aligned only when every leading stride is a whole number of 32B
+  // vectors. Odd row strides fall back to the legacy whole-buffer fill.
+  if (memRefType.getRank() > 1) {
+    auto [strides, offset] = memRefType.getStridesAndOffset();
+    (void)offset;
+    const int64_t elemBytes = static_cast<int64_t>(bits / 8);
+    for (unsigned d = 0; d + 1 < static_cast<unsigned>(memRefType.getRank());
+         ++d) {
+      if (strides[d] == ShapedType::kDynamic ||
+          (strides[d] * elemBytes) % 32 != 0)
+        return false;
+    }
+  }
   return true;
 }
 
@@ -574,6 +603,24 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
                                     int64_t padded, unsigned elemBits,
                                     int64_t group) {
   const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
+  // [F1a] Rank-N: the eligibility gate guarantees every leading dim is
+  // statically full, so each segment subview extends the leading dims
+  // verbatim and stays clipped only along the last dim. Rank-1 builds
+  // empty lead vectors and produces exactly the original IR.
+  auto bufTy = cast<MemRefType>(localMem.getType());
+  const unsigned rank = bufTy.getRank();
+  SmallVector<OpFoldResult> leadOff, leadSize, leadStride;
+  for (unsigned d = 0; d + 1 < rank; ++d) {
+    leadOff.push_back(b.getIndexAttr(0));
+    leadSize.push_back(b.getIndexAttr(bufTy.getDimSize(d)));
+    leadStride.push_back(b.getIndexAttr(1));
+  }
+  auto withLast = [](const SmallVector<OpFoldResult> &lead,
+                     OpFoldResult last) {
+    SmallVector<OpFoldResult> out = lead;
+    out.push_back(last);
+    return out;
+  };
   Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
   Value kVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(K));
   (void)kVal; // [P1] modulo chain replaced by mask form below
@@ -605,10 +652,8 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
   // at worst (still cheaper than the manual scalar loop).
   Value headSize = b.create<arith::SubIOp>(loc, alignUp, validVal);
   auto headView = b.create<memref::SubViewOp>(
-      loc, localMem,
-      ArrayRef<OpFoldResult>{validVal},
-      ArrayRef<OpFoldResult>{headSize},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
+      loc, localMem, withLast(leadOff, validVal),
+      withLast(leadSize, headSize), withLast(leadStride, b.getIndexAttr(1)));
   if (group >= 0) {
     headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
     headView->setAttr(kTailFillAttr, b.getUnitAttr());
@@ -619,9 +664,8 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
   // 2) main tail: linalg.fill on [alignUp, padded).
   Value tailSize = b.create<arith::SubIOp>(loc, paddedVal, alignUp);
   auto subView = b.create<memref::SubViewOp>(
-      loc, localMem, ArrayRef<OpFoldResult>{alignUp},
-      ArrayRef<OpFoldResult>{tailSize},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
+      loc, localMem, withLast(leadOff, alignUp), withLast(leadSize, tailSize),
+      withLast(leadStride, b.getIndexAttr(1)));
   if (group >= 0) {
     subView->setAttr(kTailFillGroupAttr,
                      b.getI64IntegerAttr(group));
@@ -1198,13 +1242,14 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
                      !deinterleaveCandidate && staticCostOk &&
                      tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&
-                     dynamicTailFillEligible(allocOp) &&
+                     dynamicTailFillEligible(allocOp, mstate.dims) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy) &&
                      mask &&
                      tailFillRatioAllows(
                           mask, bufTy.getShape().back())) {
-            // [TAIL-FILL-DYN] relax the static-dims gate: rank-1 with a
-            // runtime last-dim prefix (e.g. col < n_cols) defers the fill
+            // [TAIL-FILL-DYN] relax the static-dims gate: rank-N whose only
+            // clipped dim is the last, with a runtime last-dim prefix (e.g.
+            // col < n_cols) defers the fill
             // through the 3-segment dynamic form instead of falling back to
             // the whole-buffer fill guarded by scf.if.
             dynamicTailFill = true;
