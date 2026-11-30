@@ -589,16 +589,14 @@ static bool tailFillRatioAllows(Value mask, int64_t padded) {
 // full (a runtime SSA value or a constant prefix); it is reported through
 // clipDim so the full-tile gate, the ratio gate, the clamp, and the fill
 // emitter can address the clipped axis instead of assuming the last dim.
-// Rank-N is allowed when only the LAST dim can be clipped: every leading
-// dim must statically cover its full buffer extent (maskDim[d] equals the
-// dim size), so the copy region and the three segments stay column-shaped
-// and the last-dim tail emitter is valid verbatim. The last dim of
-// maskDim may be a runtime SSA value; prefix-from-zero is checked by the
-// caller.
-// [F1b] The gate stays last-dim-only on purpose: opening the first dim
-// (row masks) is deferred until the full-tile/ratio gates, the clamp, and
-// the fill emitter all address clipDim - otherwise a first-dim load would
-// defer into a fill path that still reads the last dim and emits nothing.
+// The clip may sit on the FIRST or the LAST dim: a last-dim clip (column
+// masks) keeps the F1a 3-segment emitter verbatim; a first-dim clip (row
+// masks) goes to the single-segment leading-dim emitter, whose alignment
+// the stride guard below guarantees. Rank-3+ middle dims stay out of
+// scope (cube hardware tops out at rank 2). Every non-clipped dim must
+// statically cover its full buffer extent (maskDim[d] equals the dim
+// size, enforced by the unique-clipped-dim loop). The clipped dim may be
+// a runtime SSA value; prefix-from-zero is checked by the caller.
 static bool dynamicTailFillEligible(Value localMem,
                                     ArrayRef<OpFoldResult> maskDim,
                                     unsigned &clipDim) {
@@ -630,12 +628,15 @@ static bool dynamicTailFillEligible(Value localMem,
   }
   if (clipped == -1)
     clipped = static_cast<int>(memRefType.getRank()) - 1; // all-full no-op
-  else if (clipped != static_cast<int>(memRefType.getRank()) - 1) {
-    // [F1a] Still last-dim-only (see the [F1b] note above): a leading
-    // clipped dim keeps the legacy whole-buffer fill.
+  else if (clipped != 0 &&
+           clipped != static_cast<int>(memRefType.getRank()) - 1) {
+    // [F1b] Row masks open: a FIRST- or LAST-dim clip defers (first dim
+    // => single-segment leading emitter, last dim => 3-segment emitter).
+    // Rank-3+ middle dims stay out of scope (cube hardware tops out at
+    // rank 2) and keep the conservative whole-buffer fill.
     std::cout << "[F1B] eligible: clipped dim " << clipped
-              << " is not the last (rank " << memRefType.getRank() << ")"
-              << std::endl;
+              << " is neither first nor last (rank "
+              << memRefType.getRank() << ")" << std::endl;
     return false;
   }
   clipDim = static_cast<unsigned>(clipped);
@@ -1325,11 +1326,11 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   Value tensorOtherBase;
   Value deferredTailFillOther; // [TAIL-FILL] non-null => fill deferred to
                                // after the copy op
-  bool dynamicTailFill = false; // [TAIL-FILL-DYN] use the 3-segment form
+  bool dynamicTailFill = false; // [TAIL-FILL-DYN] defer to the dynamic
+                                // emitters (3-seg last-dim / 1-seg first)
   int64_t tailFillGroup = -1;   // [TAIL-FILL] contract id, -1 = untagged
-  unsigned tailFillClipDim = 0; // [F1b] clipped axis, set when
-                                // dynamicTailFill holds (currently
-                                // always the last dim)
+  unsigned tailFillClipDim = 0; // [F1b] clipped axis (first or last dim),
+                                // set when dynamicTailFill holds
   if (other) {
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
@@ -1394,10 +1395,11 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                      tailFillRatioAllows(
                           mask, bufTy.getShape()[tailFillClipDim])) {
             // [TAIL-FILL-DYN] relax the static-dims gate: rank-N whose only
-            // clipped dim is the last, with a runtime last-dim prefix (e.g.
-            // col < n_cols) defers the fill
-            // through the 3-segment dynamic form instead of falling back to
-            // the whole-buffer fill guarded by scf.if.
+            // clipped dim is the first or the last, with a runtime prefix
+            // (e.g. col < n_cols / row < n_rows), defers the fill through
+            // the dynamic emitters (3-segment last-dim, single-segment
+            // first-dim) instead of falling back to the whole-buffer fill
+            // guarded by scf.if.
             dynamicTailFill = true;
             tailFillEligible = true;
             std::cout << "[YJY]in the dynamic load mask " << std::endl;
