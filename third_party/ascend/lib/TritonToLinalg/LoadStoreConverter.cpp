@@ -759,21 +759,74 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
                            ValueRange{subView.getResult()});
 }
 
+// [F1b] Leading-dim (row) clip emitter: the fill region spans
+// [valid, padded) along clipDim and the FULL extent of every other dim.
+// The eligibility gate's stride guard makes every leading stride a whole
+// number of 32B vectors, so the region start (valid * trailing-extent
+// elements) and every row run (innermost extent in bytes) are 32B-aligned
+// - a head hole cannot exist and ONE linalg.fill covers the region: no
+// alignUp chain, no head segment. The subview carries the same tail_fill
+// group contract as the 3-segment emitter, so the sync solver overlaps
+// the copy (MTE2) and the fill (V) exactly as in the last-dim form.
+static void emitDynamicLeadingClipFill(OpBuilder &b, Location loc,
+                                       Value other, Value localMem,
+                                       Value validVal, int64_t padded,
+                                       unsigned clipDim, int64_t group) {
+  auto bufTy = cast<MemRefType>(localMem.getType());
+  const unsigned rank = bufTy.getRank();
+  // Cheap defensive clamp, same as the 3-segment emitter: the defer site
+  // already bounds valid by padded; this guards a malformed analysis.
+  Value zeroVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(0));
+  Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
+  Value validLo = b.create<arith::MaxSIOp>(loc, validVal, zeroVal);
+  Value validClamped = b.create<arith::MinSIOp>(loc, validLo, paddedVal);
+  // Clipped axis: [validClamped, padded). Every other axis: full extent.
+  SmallVector<OpFoldResult> offs, sizes;
+  for (unsigned d = 0; d < rank; ++d) {
+    if (d == clipDim) {
+      offs.push_back(validClamped);
+      sizes.push_back(
+          b.create<arith::SubIOp>(loc, paddedVal, validClamped).getResult());
+    } else {
+      offs.push_back(b.getIndexAttr(0));
+      sizes.push_back(b.getIndexAttr(bufTy.getDimSize(d)));
+    }
+  }
+  SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
+  auto subView =
+      b.create<memref::SubViewOp>(loc, localMem, offs, sizes, strides);
+  if (group >= 0) {
+    subView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
+    subView->setAttr(kTailFillAttr, b.getUnitAttr());
+  }
+  b.create<linalg::FillOp>(loc, ValueRange{other},
+                           ValueRange{subView.getResult()});
+}
+
+// [F1b] clipDim selects the clipped axis: the valid extent is read from
+// maskDim[clipDim] and padded from shape[clipDim]. A last-dim clip keeps
+// the F1a 3-segment emitter and its IR verbatim; any other clip (row
+// masks) goes to the single-segment leading-dim emitter.
 static void fillTailWithOtherDynamicScenario(
     Value other, Value localMem, ArrayRef<OpFoldResult> maskDim,
-    ConversionPatternRewriter &rewriter, int64_t group) {
+    ConversionPatternRewriter &rewriter, int64_t group, unsigned clipDim) {
   auto loc = localMem.getLoc();
   auto memRefType = cast<MemRefType>(localMem.getType());
-  const int64_t padded = memRefType.getShape().back();
+  const int64_t padded = memRefType.getShape()[clipDim];
   const unsigned elemBits =
       memRefType.getElementType().getIntOrFloatBitWidth();
+  std::cout << "[F1B] fill: clipDim " << clipDim << ", padded " << padded
+            << ", emitter "
+            << (clipDim + 1 == memRefType.getRank() ? "last-dim 3-seg"
+                                                   : "leading-dim 1-seg")
+            << std::endl;
 
   Value validVal;
-  if (isa<Attribute>(maskDim.back())) {
+  if (isa<Attribute>(maskDim[clipDim])) {
     validVal = rewriter.create<arith::ConstantOp>(
-        loc, cast<IntegerAttr>(cast<Attribute>(maskDim.back())));
+        loc, cast<IntegerAttr>(cast<Attribute>(maskDim[clipDim])));
   } else {
-    validVal = cast<Value>(maskDim.back());
+    validVal = cast<Value>(maskDim[clipDim]);
   }
   if (!validVal.getType().isIndex()) {
     validVal = rewriter.create<arith::IndexCastOp>(
@@ -791,8 +844,12 @@ static void fillTailWithOtherDynamicScenario(
   {
     OpBuilder::InsertionGuard guard(rewriter);
     rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-    emitDynamicTailSegments(rewriter, loc, other, localMem, validVal, padded,
-                            elemBits, group);
+    if (clipDim + 1 == memRefType.getRank())
+      emitDynamicTailSegments(rewriter, loc, other, localMem, validVal,
+                               padded, elemBits, group);
+    else
+      emitDynamicLeadingClipFill(rewriter, loc, other, localMem, validVal,
+                                 padded, clipDim, group);
   }
 }
 
@@ -1352,15 +1409,17 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             // [TAIL-FILL] Clamp the runtime valid extent to the padded size so
             // a malformed mask (valid > padded) can never produce an
             // out-of-bounds copy. The clamped value is the single SSA used by
-            // copy / head / tail, preserving the GSS adjacency proof.
-            if (auto v = mstate.dims.back().dyn_cast<Value>()) {
+            // the copy and the fill segments, preserving the GSS adjacency
+            // proof. [F1b] The bound follows the clipped axis, not the last
+            // dim.
+            if (auto v = mstate.dims[tailFillClipDim].dyn_cast<Value>()) {
               if (!v.getType().isIndex())
                 v = rewriter.create<arith::IndexCastOp>(
                     loc, rewriter.getIndexType(), v);
               Value paddedC = rewriter.create<arith::ConstantOp>(
                   loc, rewriter.getIndexAttr(
-                           bufTy.getDimSize(bufTy.getRank() - 1)));
-              mstate.dims.back() =
+                           bufTy.getDimSize(tailFillClipDim)));
+              mstate.dims[tailFillClipDim] =
                   rewriter.create<arith::MinUIOp>(loc, v, paddedC)
                       .getResult();
             }
@@ -1434,7 +1493,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
         if (dynamicTailFill)
           fillTailWithOtherDynamicScenario(deferredTailFillOther, allocOp,
                                            mstate.dims, rewriter,
-                                           tailFillGroup);
+                                           tailFillGroup, tailFillClipDim);
         else
           fillTailWithOtherForMaskScenario(deferredTailFillOther, allocOp,
                                            mstate.dims, rewriter);
