@@ -498,7 +498,13 @@ static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy,
   if (srcExtent == ShapedType::kDynamic || bufExtent == ShapedType::kDynamic ||
       bufExtent <= 0)
     return false;
-  return srcExtent % bufExtent == 0;
+  if (srcExtent % bufExtent == 0) {
+    std::cout << "[F1B] fulltile: src " << srcExtent << " % buf "
+              << bufExtent << " == 0 along clip dim " << clipDim
+              << std::endl;
+    return true;
+  }
+  return false;
 }
 
 // [P2'][TAIL-FILL]
@@ -547,14 +553,23 @@ static std::optional<int64_t> tailFillConstUpperBound(Value mask) {
 //   代价 ≈ (P - Vtail) * k（动态长度 fill 每元素贵 k≈3.5 倍）+ ~190 条标量
 //   (V+P) - k(P-V) > 0  <=>  V/P > (k-1)/(k+1) ≈ 0.55
 static bool tailFillRatioAllows(Value mask, int64_t padded) {
-  if (padded <= 0)
+  if (padded <= 0) {
+    std::cout << "[F1B] ratio: padded " << padded << " <= 0" << std::endl;
     return false;
+  }
   auto ub = tailFillConstUpperBound(mask);
-  if (!ub)
+  if (!ub) {
+    std::cout << "[F1B] ratio: no constexpr upper bound" << std::endl;
     return false; // 运行期上界（flatten 家族）→ 禁用
+  }
   const int64_t vTail = *ub % padded;
-  if (vTail == 0)
+  if (vTail == 0) {
+    std::cout << "[F1B] ratio: ub " << *ub << " % padded " << padded
+              << " == 0 (full)" << std::endl;
     return true; // 全满：交给 P3 处理
+  }
+  std::cout << "[F1B] ratio: vTail " << vTail << " / padded " << padded
+            << " = " << (vTail * 100 / padded) << "%" << std::endl;
   return vTail * 100 >= padded * 55; // V/P >= 0.55
 }
 
@@ -578,12 +593,18 @@ static bool dynamicTailFillEligible(Value localMem,
                                     ArrayRef<OpFoldResult> maskDim,
                                     unsigned &clipDim) {
   auto memRefType = dyn_cast<MemRefType>(localMem.getType());
-  if (!memRefType || !memRefType.hasStaticShape())
+  if (!memRefType || !memRefType.hasStaticShape()) {
+    std::cout << "[F1B] eligible: buffer shape is not static" << std::endl;
     return false;
-  if (memRefType.getRank() < 1)
+  }
+  if (memRefType.getRank() < 1) {
+    std::cout << "[F1B] eligible: rank 0" << std::endl;
     return false;
-  if (maskDim.size() != static_cast<size_t>(memRefType.getRank()))
+  }
+  if (maskDim.size() != static_cast<size_t>(memRefType.getRank())) {
+    std::cout << "[F1B] eligible: maskDim rank mismatch" << std::endl;
     return false;
+  }
   // [F1b] Locate the unique non-static-full dim (the clipped axis); more
   // than one clipped dim keeps the conservative rejection.
   int clipped = -1;
@@ -591,23 +612,34 @@ static bool dynamicTailFillEligible(Value localMem,
     auto v = getConstantIntValue(maskDim[d]);
     if (v && *v == memRefType.getDimSize(d))
       continue; // statically full: not the clipped axis
-    if (clipped != -1)
+    if (clipped != -1) {
+      std::cout << "[F1B] eligible: more than one clipped dim" << std::endl;
       return false;
+    }
     clipped = static_cast<int>(d);
   }
   if (clipped == -1)
     clipped = static_cast<int>(memRefType.getRank()) - 1; // all-full no-op
-  else if (clipped != static_cast<int>(memRefType.getRank()) - 1)
+  else if (clipped != static_cast<int>(memRefType.getRank()) - 1) {
     // [F1a] Still last-dim-only (see the [F1b] note above): a leading
     // clipped dim keeps the legacy whole-buffer fill.
+    std::cout << "[F1B] eligible: clipped dim " << clipped
+              << " is not the last (rank " << memRefType.getRank() << ")"
+              << std::endl;
     return false;
+  }
   clipDim = static_cast<unsigned>(clipped);
   auto elemTy = memRefType.getElementType();
-  if (!elemTy.isIntOrFloat())
+  if (!elemTy.isIntOrFloat()) {
+    std::cout << "[F1B] eligible: non-scalar element type" << std::endl;
     return false;
+  }
   unsigned bits = elemTy.getIntOrFloatBitWidth();
-  if (bits == 0 || (32 * 8) % bits != 0)
+  if (bits == 0 || (32 * 8) % bits != 0) {
+    std::cout << "[F1B] eligible: " << bits << " bits do not divide 32B"
+              << std::endl;
     return false;
+  }
   // [F1a] Row-alignment guard: a multi-dim segment's per-row runs stay
   // 32B-aligned only when every leading stride is a whole number of 32B
   // vectors. Odd row strides fall back to the legacy whole-buffer fill.
@@ -618,8 +650,11 @@ static bool dynamicTailFillEligible(Value localMem,
     for (unsigned d = 0; d + 1 < static_cast<unsigned>(memRefType.getRank());
          ++d) {
       if (strides[d] == ShapedType::kDynamic ||
-          (strides[d] * elemBytes) % 32 != 0)
+          (strides[d] * elemBytes) % 32 != 0) {
+        std::cout << "[F1B] eligible: stride " << d << " not 32B-aligned"
+                  << std::endl;
         return false;
+      }
     }
   }
   return true;
@@ -1299,6 +1334,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             dynamicTailFill = true;
             tailFillEligible = true;
             std::cout << "[YJY]in the dynamic load mask " << std::endl;
+            std::cout << "[F1B] defer: clipDim " << tailFillClipDim
+                      << ", padded " << bufTy.getShape()[tailFillClipDim]
+                      << std::endl;
             Operation *allocDef = allocOp.getDefiningOp();
             tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
             // [TAIL-FILL] Clamp the runtime valid extent to the padded size so
