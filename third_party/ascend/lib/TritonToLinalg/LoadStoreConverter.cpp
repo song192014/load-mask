@@ -463,11 +463,18 @@ fillTailWithOtherForMaskScenario(Value other, Value localMem,
 }
 
 
-// [P3] Compile-time full-tile detection: if the SOURCE tensor's last dim
-// (N_COLS) is a compile-time constant AND is divisible by the padded
-// buffer's last dim (BLOCK), every strip is provably full (V == P).
-// Skip the dynamic branch entirely - no minui/guard/head/tail emitted.
-static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy) {
+// [P3] Compile-time full-tile detection: if the SOURCE tensor's clipped
+// dim (N_COLS for a last-dim clip, N_ROWS for a first-dim clip) is a
+// compile-time constant AND is divisible by the padded buffer's same dim
+// (BLOCK), every strip is provably full (V == P). Skip the dynamic branch
+// entirely - no minui/guard/head/tail emitted.
+// [F1b] The compared axis follows clipDim, aligned from the trailing
+// dims: src may carry extra leading dims (e.g. a batch index folded into
+// the base pointer) which stay out of the comparison. Ranks that do not
+// line up stay conservative (not full), which only costs a missed defer,
+// never correctness.
+static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy,
+                                         unsigned clipDim) {
   Value src = ptr;
   for (int i = 0; i < 4; ++i) {
     if (auto cast = dyn_cast_or_null<memref::ReinterpretCastOp>(
@@ -480,11 +487,18 @@ static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy) {
   auto srcTy = dyn_cast<MemRefType>(src.getType());
   if (!srcTy || srcTy.getRank() == 0 || bufTy.getRank() == 0)
     return false;
-  int64_t srcLast = srcTy.getShape().back();
-  int64_t bufLast = bufTy.getShape().back();
-  if (srcLast == ShapedType::kDynamic || bufLast == ShapedType::kDynamic || bufLast <= 0)
+  // [F1b] Trailing-dim alignment: clipDim == rank-1 keeps the historical
+  // last-dim comparison verbatim for every source rank.
+  const int64_t srcDim =
+      srcTy.getRank() - (bufTy.getRank() - static_cast<int64_t>(clipDim));
+  if (srcDim < 0)
     return false;
-  return srcLast % bufLast == 0;
+  int64_t srcExtent = srcTy.getShape()[srcDim];
+  int64_t bufExtent = bufTy.getShape()[clipDim];
+  if (srcExtent == ShapedType::kDynamic || bufExtent == ShapedType::kDynamic ||
+      bufExtent <= 0)
+    return false;
+  return srcExtent % bufExtent == 0;
 }
 
 // [P2'][TAIL-FILL]
@@ -1272,7 +1286,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                      tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&
                      dynamicTailFillEligible(allocOp, mstate.dims,
                                              tailFillClipDim) &&
-                     !tailFillCompileTimeFullTile(ptr, bufTy) &&
+                     !tailFillCompileTimeFullTile(ptr, bufTy,
+                                                   tailFillClipDim) &&
                      mask &&
                      tailFillRatioAllows(
                           mask, bufTy.getShape().back())) {
