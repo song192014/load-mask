@@ -546,14 +546,23 @@ static bool tailFillRatioAllows(Value mask, int64_t padded) {
 
 // [TAIL-FILL-DYN] Eligibility for the dynamic-prefix relaxation: a
 // static-shaped buffer with int/float elements whose size divides 32B.
+// The clipped axis is the unique dim of maskDim that is not statically
+// full (a runtime SSA value or a constant prefix); it is reported through
+// clipDim so the full-tile gate, the ratio gate, the clamp, and the fill
+// emitter can address the clipped axis instead of assuming the last dim.
 // Rank-N is allowed when only the LAST dim can be clipped: every leading
 // dim must statically cover its full buffer extent (maskDim[d] equals the
 // dim size), so the copy region and the three segments stay column-shaped
 // and the last-dim tail emitter is valid verbatim. The last dim of
 // maskDim may be a runtime SSA value; prefix-from-zero is checked by the
 // caller.
+// [F1b] The gate stays last-dim-only on purpose: opening the first dim
+// (row masks) is deferred until the full-tile/ratio gates, the clamp, and
+// the fill emitter all address clipDim - otherwise a first-dim load would
+// defer into a fill path that still reads the last dim and emits nothing.
 static bool dynamicTailFillEligible(Value localMem,
-                                    ArrayRef<OpFoldResult> maskDim) {
+                                    ArrayRef<OpFoldResult> maskDim,
+                                    unsigned &clipDim) {
   auto memRefType = dyn_cast<MemRefType>(localMem.getType());
   if (!memRefType || !memRefType.hasStaticShape())
     return false;
@@ -561,14 +570,24 @@ static bool dynamicTailFillEligible(Value localMem,
     return false;
   if (maskDim.size() != static_cast<size_t>(memRefType.getRank()))
     return false;
-  // [F1a] Only the last dim may be clipped: leading dims must be
-  // statically full so the segment subviews extend them verbatim.
-  for (unsigned d = 0; d + 1 < static_cast<unsigned>(memRefType.getRank());
-       ++d) {
+  // [F1b] Locate the unique non-static-full dim (the clipped axis); more
+  // than one clipped dim keeps the conservative rejection.
+  int clipped = -1;
+  for (unsigned d = 0; d < static_cast<unsigned>(memRefType.getRank()); ++d) {
     auto v = getConstantIntValue(maskDim[d]);
-    if (!v || *v != memRefType.getDimSize(d))
+    if (v && *v == memRefType.getDimSize(d))
+      continue; // statically full: not the clipped axis
+    if (clipped != -1)
       return false;
+    clipped = static_cast<int>(d);
   }
+  if (clipped == -1)
+    clipped = static_cast<int>(memRefType.getRank()) - 1; // all-full no-op
+  else if (clipped != static_cast<int>(memRefType.getRank()) - 1)
+    // [F1a] Still last-dim-only (see the [F1b] note above): a leading
+    // clipped dim keeps the legacy whole-buffer fill.
+    return false;
+  clipDim = static_cast<unsigned>(clipped);
   auto elemTy = memRefType.getElementType();
   if (!elemTy.isIntOrFloat())
     return false;
@@ -1192,6 +1211,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                // after the copy op
   bool dynamicTailFill = false; // [TAIL-FILL-DYN] use the 3-segment form
   int64_t tailFillGroup = -1;   // [TAIL-FILL] contract id, -1 = untagged
+  unsigned tailFillClipDim = 0; // [F1b] clipped axis, set when
+                                // dynamicTailFill holds (currently
+                                // always the last dim)
   if (other) {
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
@@ -1248,7 +1270,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
                      !deinterleaveCandidate && staticCostOk &&
                      tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&
-                     dynamicTailFillEligible(allocOp, mstate.dims) &&
+                     dynamicTailFillEligible(allocOp, mstate.dims,
+                                             tailFillClipDim) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy) &&
                      mask &&
                      tailFillRatioAllows(
