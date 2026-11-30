@@ -514,9 +514,19 @@ static std::optional<int64_t> tailFillConstUpperBound(Value mask) {
   // [TAIL-FILL-DYN][F1a] A rank>=2 mask reaches the load wrapped in
   // tt.broadcast (cmp of shape [1,N] broadcast to [R,N]); broadcasting
   // never changes the cmp's upper bound, so peel the wrappers first.
-  // Rank-1 masks have no wrapper: the loop is a no-op for them.
-  while (auto broadcastOp = mask.getDefiningOp<triton::BroadcastOp>())
-    mask = broadcastOp.getSrc();
+  // [TAIL-FILL-DYN][F1b] A row mask written as `mask[:, None]` keeps the
+  // cmp 1D and reaches the load as broadcast(expand_dims(cmp)); an
+  // expand_dims, like a broadcast, never changes the cmp's upper bound,
+  // so peel both wrapper kinds. Rank-1 masks have no wrapper: the loop is
+  // a no-op for them.
+  while (true) {
+    if (auto broadcastOp = mask.getDefiningOp<triton::BroadcastOp>())
+      mask = broadcastOp.getSrc();
+    else if (auto expandOp = mask.getDefiningOp<triton::ExpandDimsOp>())
+      mask = expandOp.getSrc();
+    else
+      break;
+  }
   auto cmp = mask.getDefiningOp<arith::CmpIOp>();
   if (!cmp)
     return std::nullopt;
@@ -1325,7 +1335,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                                    tailFillClipDim) &&
                      mask &&
                      tailFillRatioAllows(
-                          mask, bufTy.getShape().back())) {
+                          mask, bufTy.getShape()[tailFillClipDim])) {
             // [TAIL-FILL-DYN] relax the static-dims gate: rank-N whose only
             // clipped dim is the last, with a runtime last-dim prefix (e.g.
             // col < n_cols) defers the fill
