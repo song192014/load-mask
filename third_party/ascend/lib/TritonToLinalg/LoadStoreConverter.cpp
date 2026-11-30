@@ -491,6 +491,12 @@ static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy) {
 // 取 prefix mask（offs < C）里那个编译期常量 C。
 // 取不到 → 上界是运行期值（flatten kernel 的 n_elements），此时不启用 defer。
 static std::optional<int64_t> tailFillConstUpperBound(Value mask) {
+  // [TAIL-FILL-DYN][F1a] A rank>=2 mask reaches the load wrapped in
+  // tt.broadcast (cmp of shape [1,N] broadcast to [R,N]); broadcasting
+  // never changes the cmp's upper bound, so peel the wrappers first.
+  // Rank-1 masks have no wrapper: the loop is a no-op for them.
+  while (auto broadcastOp = mask.getDefiningOp<triton::BroadcastOp>())
+    mask = broadcastOp.getSrc();
   auto cmp = mask.getDefiningOp<arith::CmpIOp>();
   if (!cmp)
     return std::nullopt;
