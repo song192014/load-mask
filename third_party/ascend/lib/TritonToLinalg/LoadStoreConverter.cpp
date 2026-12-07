@@ -696,6 +696,143 @@ static Value bcPeelCheckedEnd(OpFoldResult size, Value start) {
   return Value{};
 }
 
+// [TAIL-FILL-BC][one-sided] Provably-empty prefix hole check.
+//
+// getCheckedTileSlice (MemoryPointer.cpp) clamps a checked axis' tile start
+// as: start = min(extent, max(0, 0 - coordinate)). When the coordinate is
+// provably non-negative, 0 - coordinate <= 0, so max(0, 0 - coordinate) == 0
+// and start == 0: the prefix hole [0, start) is provably empty. Emitting it
+// anyway lowers to a zero-extent strip whose prologue (subview descriptor +
+// VF call + clamp arith) still executes every iteration -- the k_attn tax.
+// The FA k-block coordinate is exactly this shape: an i32 scf.for iter_arg
+// starting at 0 and stepped by BLOCK_N each round, index-cast to index.
+//
+// Non-negativity whitelist (conservative; anything unmatched keeps the
+// two-sided form):
+//   * constant >= 0
+//   * maxsi(0, _) / maxsi(_, 0) (pre-clamped)
+//   * addi/muli of a whitelisted value with a non-negative constant
+//   * index_cast of a scf.for region iter_arg whose init value is a
+//     non-negative constant and whose yield is addi(iterArg, non-negative
+//     constant) or the iter arg itself.
+static bool isProvablyNonNegativeIndex(Value v, int depth);
+
+// Match start = minsi(extent, maxsi(subi(0, X), 0)) (either operand order,
+// single min/max wrappers); on success set coordinateOut = X.
+static bool matchZeroClampChain(Value start, Value &coordinateOut) {
+  Value inner = start;
+  if (auto minOp = start.getDefiningOp<arith::MinSIOp>()) {
+    Value lhs = minOp.getLhs(), rhs = minOp.getRhs();
+    auto cL = getConstantIntValue(lhs), cR = getConstantIntValue(rhs);
+    if (cR && *cR > 0)
+      inner = lhs;
+    else if (cL && *cL > 0)
+      inner = rhs;
+    else
+      return false;
+  }
+  auto maxOp = inner.getDefiningOp<arith::MaxSIOp>();
+  if (!maxOp)
+    return false;
+  Value operands[2] = {maxOp.getLhs(), maxOp.getRhs()};
+  for (Value a : operands) {
+    Value b = (a == operands[0]) ? operands[1] : operands[0];
+    if (!isConstantIntValue(b, 0))
+      continue;
+    auto subOp = a.getDefiningOp<arith::SubIOp>();
+    if (subOp && isConstantIntValue(subOp.getLhs(), 0)) {
+      coordinateOut = subOp.getRhs();
+      return true;
+    }
+  }
+  return false;
+}
+
+// v = index_cast(i32 blockArg) where blockArg is a scf.for region iter_arg
+// with a non-negative constant init and a non-negative-constant step yield.
+static bool matchNonNegLoopBase(Value v) {
+  auto castOp = v.getDefiningOp<arith::IndexCastOp>();
+  if (!castOp)
+    return false;
+  auto blockArg = dyn_cast<BlockArgument>(castOp.getOperand());
+  if (!blockArg)
+    return false;
+  auto forOp = dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp());
+  if (!forOp)
+    return false;
+  // scf.for entry-block args: [iv, initArgs...].
+  unsigned argNo = blockArg.getArgNumber();
+  if (argNo == 0 || argNo > forOp.getNumRegionIterArgs())
+    return false;
+  unsigned iterIdx = argNo - 1;
+  // The init value may itself be a computed grid-tiling expression
+  // (e.g. (pid % NUM_BLOCKS_M) * 64), so prove non-negativity recursively
+  // instead of demanding a literal constant.
+  if (!isProvablyNonNegativeIndex(forOp.getInitArgs()[iterIdx], 4))
+    return false;
+  auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+  Value yielded = yield.getOperand(iterIdx);
+  if (yielded == Value(blockArg))
+    return true; // unchanged across iterations
+  if (auto addOp = yielded.getDefiningOp<arith::AddIOp>()) {
+    Value other =
+        addOp.getLhs() == Value(blockArg) ? addOp.getRhs() : addOp.getLhs();
+    auto c = getConstantIntValue(other);
+    if (c && *c >= 0)
+      return true;
+  }
+  return false;
+}
+
+static bool isProvablyNonNegativeIndex(Value v, int depth) {
+  if (depth <= 0)
+    return false;
+  if (auto c = getConstantIntValue(v))
+    return *c >= 0;
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return false;
+  if (auto maxOp = dyn_cast<arith::MaxSIOp>(def)) {
+    if (isConstantIntValue(maxOp.getLhs(), 0) ||
+        isConstantIntValue(maxOp.getRhs(), 0))
+      return true;
+  }
+  // remsi(X, C>0): grid-tiling shape (pid % NUM_BLOCKS). Triton program ids
+  // are language-level non-negative ([0, grid)), and C-truncating remainder
+  // keeps the sign of the dividend, so a pid-domain operand stays in [0, C).
+  // Unmatched (manifestly negative) dividends keep the two-sided form.
+  if (auto remOp = dyn_cast<arith::RemSIOp>(def)) {
+    if (auto c = getConstantIntValue(remOp.getRhs()); c && *c > 0)
+      return true;
+    if (auto c = getConstantIntValue(remOp.getLhs()); c && *c > 0)
+      return true;
+  }
+  if (auto addOp = dyn_cast<arith::AddIOp>(def)) {
+    if (auto c = getConstantIntValue(addOp.getLhs()); c && *c >= 0)
+      return isProvablyNonNegativeIndex(addOp.getRhs(), depth - 1);
+    if (auto c = getConstantIntValue(addOp.getRhs()); c && *c >= 0)
+      return isProvablyNonNegativeIndex(addOp.getLhs(), depth - 1);
+    return false;
+  }
+  if (auto mulOp = dyn_cast<arith::MulIOp>(def)) {
+    if (auto c = getConstantIntValue(mulOp.getLhs()); c && *c >= 0)
+      return isProvablyNonNegativeIndex(mulOp.getRhs(), depth - 1);
+    if (auto c = getConstantIntValue(mulOp.getRhs()); c && *c >= 0)
+      return isProvablyNonNegativeIndex(mulOp.getLhs(), depth - 1);
+    return false;
+  }
+  return matchNonNegLoopBase(v);
+}
+
+static bool provablyEmptyPrefixHole(Value start) {
+  if (isConstantIntValue(start, 0))
+    return true;
+  Value coordinate;
+  if (!matchZeroClampChain(start, coordinate))
+    return false;
+  return isProvablyNonNegativeIndex(coordinate, 6);
+}
+
 // [TAIL-FILL-BC][v-dyn] Two-sided dynamic strips for the boundaryCheck copy
 // path. The copy writes [start, end); the tile spans [0, padded); the holes
 // are [0, start) and [end, padded).
@@ -723,18 +860,26 @@ static void emitDynamicBoundaryStrips(OpBuilder &b, Location loc, Value other,
 
   Value zeroVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(0));
 
-  // Prefix hole [0, start).
-  Value prefixSize = b.createOrFold<arith::SubIOp>(loc, start, zeroVal);
-  auto prefixView = b.create<memref::SubViewOp>(
-      loc, localMem, ArrayRef<OpFoldResult>{zeroVal},
-      ArrayRef<OpFoldResult>{prefixSize},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-  if (group >= 0) {
-    prefixView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
-    prefixView->setAttr(kTailFillAttr, b.getUnitAttr());
+  // [TAIL-FILL-BC][one-sided] Skip the prefix strip when start is provably 0
+  // (the k_attn clamp(0 - blockBase) shape): the hole [0, start) is then
+  // empty, the fill coverage loses nothing, and the copy still starts at the
+  // same `start` SSA, so the solver's disjointness rule-(a) identity is
+  // unchanged. What is saved is the per-iteration prologue of a zero-extent
+  // strip: subview descriptor + VF call + clamp-chain bookkeeping.
+  if (!provablyEmptyPrefixHole(start)) {
+    // Prefix hole [0, start).
+    Value prefixSize = b.createOrFold<arith::SubIOp>(loc, start, zeroVal);
+    auto prefixView = b.create<memref::SubViewOp>(
+        loc, localMem, ArrayRef<OpFoldResult>{zeroVal},
+        ArrayRef<OpFoldResult>{prefixSize},
+        ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
+    if (group >= 0) {
+      prefixView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
+      prefixView->setAttr(kTailFillAttr, b.getUnitAttr());
+    }
+    b.create<linalg::FillOp>(loc, ValueRange{other},
+                             ValueRange{prefixView.getResult()});
   }
-  b.create<linalg::FillOp>(loc, ValueRange{other},
-                           ValueRange{prefixView.getResult()});
 
   // alignUp = min(and(end + K-1, ~K-1), padded) -- the P1 mask form.
   Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
