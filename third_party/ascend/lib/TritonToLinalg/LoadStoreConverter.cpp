@@ -667,256 +667,6 @@ static void fillTailWithOtherDynamicScenario(
   }
 }
 
-// [TAIL-FILL-BC][v-dyn] Peel the checked-axis end value out of the size
-// expression getCheckedTileSlice produces: `max(0, subi(end, start))` (the
-// solver's matchDistanceOperand strips the same max wrappers, so the value
-// recovered here is the same SSA the solver recovers as the load's end).
-// Only that shape is accepted: the useGmStart branch produces
-// `min(available, capacity)` whose subi arm yields the tile capacity, not
-// the real end -- peeling it would start the suffix at `padded` and leave
-// the right hole unfilled. A null return keeps the load on the legacy path.
-static Value bcPeelCheckedEnd(OpFoldResult size, Value start) {
-  Value sizeVal = dyn_cast<Value>(size);
-  if (!sizeVal)
-    return Value{};
-  // max(0, subi(end, start)) or a bare subi(end, start).
-  SmallVector<Value, 2> candidates;
-  if (auto maxOp = sizeVal.getDefiningOp<arith::MaxSIOp>()) {
-    candidates.push_back(maxOp.getLhs());
-    candidates.push_back(maxOp.getRhs());
-  } else {
-    candidates.push_back(sizeVal);
-  }
-  for (Value v : candidates) {
-    if (auto subOp = v.getDefiningOp<arith::SubIOp>()) {
-      if (subOp.getRhs() == start)
-        return subOp.getLhs();
-    }
-  }
-  return Value{};
-}
-
-// [TAIL-FILL-BC][one-sided] Provably-empty prefix hole check.
-//
-// getCheckedTileSlice (MemoryPointer.cpp) clamps a checked axis' tile start
-// as: start = min(extent, max(0, 0 - coordinate)). When the coordinate is
-// provably non-negative, 0 - coordinate <= 0, so max(0, 0 - coordinate) == 0
-// and start == 0: the prefix hole [0, start) is provably empty. Emitting it
-// anyway lowers to a zero-extent strip whose prologue (subview descriptor +
-// VF call + clamp arith) still executes every iteration -- the k_attn tax.
-// The FA k-block coordinate is exactly this shape: an i32 scf.for iter_arg
-// starting at 0 and stepped by BLOCK_N each round, index-cast to index.
-//
-// Non-negativity whitelist (conservative; anything unmatched keeps the
-// two-sided form):
-//   * constant >= 0
-//   * maxsi(0, _) / maxsi(_, 0) (pre-clamped)
-//   * addi/muli of a whitelisted value with a non-negative constant
-//   * index_cast of a scf.for region iter_arg whose init value is a
-//     non-negative constant and whose yield is addi(iterArg, non-negative
-//     constant) or the iter arg itself.
-static bool isProvablyNonNegativeIndex(Value v, int depth);
-
-// Match start = minsi(extent, maxsi(subi(0, X), 0)) (either operand order,
-// single min/max wrappers); on success set coordinateOut = X.
-static bool matchZeroClampChain(Value start, Value &coordinateOut) {
-  Value inner = start;
-  if (auto minOp = start.getDefiningOp<arith::MinSIOp>()) {
-    Value lhs = minOp.getLhs(), rhs = minOp.getRhs();
-    auto cL = getConstantIntValue(lhs), cR = getConstantIntValue(rhs);
-    if (cR && *cR > 0)
-      inner = lhs;
-    else if (cL && *cL > 0)
-      inner = rhs;
-    else
-      return false;
-  }
-  auto maxOp = inner.getDefiningOp<arith::MaxSIOp>();
-  if (!maxOp)
-    return false;
-  Value operands[2] = {maxOp.getLhs(), maxOp.getRhs()};
-  for (Value a : operands) {
-    Value b = (a == operands[0]) ? operands[1] : operands[0];
-    if (!isConstantIntValue(b, 0))
-      continue;
-    auto subOp = a.getDefiningOp<arith::SubIOp>();
-    if (subOp && isConstantIntValue(subOp.getLhs(), 0)) {
-      coordinateOut = subOp.getRhs();
-      return true;
-    }
-  }
-  return false;
-}
-
-// v = index_cast(i32 blockArg) where blockArg is a scf.for region iter_arg
-// with a non-negative constant init and a non-negative-constant step yield.
-static bool matchNonNegLoopBase(Value v) {
-  auto castOp = v.getDefiningOp<arith::IndexCastOp>();
-  if (!castOp)
-    return false;
-  auto blockArg = dyn_cast<BlockArgument>(castOp.getOperand());
-  if (!blockArg)
-    return false;
-  auto forOp = dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp());
-  if (!forOp)
-    return false;
-  // scf.for entry-block args: [iv, initArgs...].
-  unsigned argNo = blockArg.getArgNumber();
-  if (argNo == 0 || argNo > forOp.getNumRegionIterArgs())
-    return false;
-  unsigned iterIdx = argNo - 1;
-  // The init value may itself be a computed grid-tiling expression
-  // (e.g. (pid % NUM_BLOCKS_M) * 64), so prove non-negativity recursively
-  // instead of demanding a literal constant.
-  if (!isProvablyNonNegativeIndex(forOp.getInitArgs()[iterIdx], 4))
-    return false;
-  auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
-  Value yielded = yield.getOperand(iterIdx);
-  if (yielded == Value(blockArg))
-    return true; // unchanged across iterations
-  if (auto addOp = yielded.getDefiningOp<arith::AddIOp>()) {
-    Value other =
-        addOp.getLhs() == Value(blockArg) ? addOp.getRhs() : addOp.getLhs();
-    auto c = getConstantIntValue(other);
-    if (c && *c >= 0)
-      return true;
-  }
-  return false;
-}
-
-static bool isProvablyNonNegativeIndex(Value v, int depth) {
-  if (depth <= 0)
-    return false;
-  if (auto c = getConstantIntValue(v))
-    return *c >= 0;
-  Operation *def = v.getDefiningOp();
-  if (!def)
-    return false;
-  if (auto maxOp = dyn_cast<arith::MaxSIOp>(def)) {
-    if (isConstantIntValue(maxOp.getLhs(), 0) ||
-        isConstantIntValue(maxOp.getRhs(), 0))
-      return true;
-  }
-  // remsi(X, C>0): grid-tiling shape (pid % NUM_BLOCKS). Triton program ids
-  // are language-level non-negative ([0, grid)), and C-truncating remainder
-  // keeps the sign of the dividend, so a pid-domain operand stays in [0, C).
-  // Unmatched (manifestly negative) dividends keep the two-sided form.
-  if (auto remOp = dyn_cast<arith::RemSIOp>(def)) {
-    if (auto c = getConstantIntValue(remOp.getRhs()); c && *c > 0)
-      return true;
-    if (auto c = getConstantIntValue(remOp.getLhs()); c && *c > 0)
-      return true;
-  }
-  if (auto addOp = dyn_cast<arith::AddIOp>(def)) {
-    if (auto c = getConstantIntValue(addOp.getLhs()); c && *c >= 0)
-      return isProvablyNonNegativeIndex(addOp.getRhs(), depth - 1);
-    if (auto c = getConstantIntValue(addOp.getRhs()); c && *c >= 0)
-      return isProvablyNonNegativeIndex(addOp.getLhs(), depth - 1);
-    return false;
-  }
-  if (auto mulOp = dyn_cast<arith::MulIOp>(def)) {
-    if (auto c = getConstantIntValue(mulOp.getLhs()); c && *c >= 0)
-      return isProvablyNonNegativeIndex(mulOp.getRhs(), depth - 1);
-    if (auto c = getConstantIntValue(mulOp.getRhs()); c && *c >= 0)
-      return isProvablyNonNegativeIndex(mulOp.getLhs(), depth - 1);
-    return false;
-  }
-  return matchNonNegLoopBase(v);
-}
-
-static bool provablyEmptyPrefixHole(Value start) {
-  if (isConstantIntValue(start, 0))
-    return true;
-  Value coordinate;
-  if (!matchZeroClampChain(start, coordinate))
-    return false;
-  return isProvablyNonNegativeIndex(coordinate, 6);
-}
-
-// [TAIL-FILL-BC][v-dyn] Two-sided dynamic strips for the boundaryCheck copy
-// path. The copy writes [start, end); the tile spans [0, padded); the holes
-// are [0, start) and [end, padded).
-//
-//   prefix: one fill on [0, start), size in distance form.
-//   suffix head: [end, alignUp(end)) -- the strip starts at the *same SSA*
-//     the solver recovers as the copy's end, so the rule-(a) identity
-//     proves disjointness with no bounds folding.
-//   suffix main: [alignUp(end), padded) -- the align-up chain is the
-//     AND-mask form (rule (c)); its size is `subi(padded, alignUp)` (rule
-//     (b) sibling ordering).
-//
-// Zero-extent strips lower to dead ops, so full and tail tiles share one
-// instruction stream. No scf.if guard on purpose: a guard would push the
-// fills into regions the downstream has_fill collection has not been
-// verified to handle.
-static void emitDynamicBoundaryStrips(OpBuilder &b, Location loc, Value other,
-                                      Value localMem, Value start, Value end,
-                                      int64_t group) {
-  auto bufTy = cast<MemRefType>(localMem.getType());
-  const int64_t padded = bufTy.getShape().back();
-  const unsigned elemBits =
-      bufTy.getElementType().getIntOrFloatBitWidth();
-  const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
-
-  Value zeroVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(0));
-
-  // [TAIL-FILL-BC][one-sided] Skip the prefix strip when start is provably 0
-  // (the k_attn clamp(0 - blockBase) shape): the hole [0, start) is then
-  // empty, the fill coverage loses nothing, and the copy still starts at the
-  // same `start` SSA, so the solver's disjointness rule-(a) identity is
-  // unchanged. What is saved is the per-iteration prologue of a zero-extent
-  // strip: subview descriptor + VF call + clamp-chain bookkeeping.
-  if (!provablyEmptyPrefixHole(start)) {
-    // Prefix hole [0, start).
-    Value prefixSize = b.createOrFold<arith::SubIOp>(loc, start, zeroVal);
-    auto prefixView = b.create<memref::SubViewOp>(
-        loc, localMem, ArrayRef<OpFoldResult>{zeroVal},
-        ArrayRef<OpFoldResult>{prefixSize},
-        ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-    if (group >= 0) {
-      prefixView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
-      prefixView->setAttr(kTailFillAttr, b.getUnitAttr());
-    }
-    b.create<linalg::FillOp>(loc, ValueRange{other},
-                             ValueRange{prefixView.getResult()});
-  }
-
-  // alignUp = min(and(end + K-1, ~K-1), padded) -- the P1 mask form.
-  Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
-  Value kMinusOneVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(K - 1));
-  Value kAlignMaskVal = b.create<arith::ConstantOp>(
-      loc, b.getIndexAttr(~static_cast<int64_t>(K - 1)));
-  Value alignBias = b.create<arith::AddIOp>(loc, end, kMinusOneVal);
-  Value alignRaw = b.create<arith::AndIOp>(loc, alignBias, kAlignMaskVal);
-  Value alignUp = b.create<arith::MinSIOp>(loc, alignRaw, paddedVal);
-
-  // Suffix head [end, alignUp): starts at the peeled end itself.
-  Value headSize = b.create<arith::SubIOp>(loc, alignUp, end);
-  auto headView = b.create<memref::SubViewOp>(
-      loc, localMem, ArrayRef<OpFoldResult>{end},
-      ArrayRef<OpFoldResult>{headSize},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-  if (group >= 0) {
-    headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
-    headView->setAttr(kTailFillAttr, b.getUnitAttr());
-  }
-  b.create<linalg::FillOp>(loc, ValueRange{other},
-                           ValueRange{headView.getResult()});
-
-  // Suffix main [alignUp, padded).
-  Value tailSize = b.create<arith::SubIOp>(loc, paddedVal, alignUp);
-  auto subView = b.create<memref::SubViewOp>(
-      loc, localMem, ArrayRef<OpFoldResult>{alignUp},
-      ArrayRef<OpFoldResult>{tailSize},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-  if (group >= 0) {
-    subView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
-    subView->setAttr(kTailFillAttr, b.getUnitAttr());
-  }
-  b.create<linalg::FillOp>(loc, ValueRange{other},
-                           ValueRange{subView.getResult()});
-}
-
 // Masked load whose `other` is a non-scalar tensor.
 // ---------------------------------------------------------------------------
 // Case 1: other = mask   (Python: tl.load(ptr, mask=mask, other=mask))
@@ -1259,12 +1009,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                         boundarySizes);
     }
     Value deferredBoundaryTailFill;
-    // [TAIL-FILL-BC][v-dyn] dynamic vector defer state: a 1D integer
-    // position-vector load (FA's q_attn/k_attn) whose checked extent is a
-    // runtime value takes the two-sided strip path.
-    bool bcVectorTailFill = false;
-    Value bcCheckedStartVal, bcCheckedEndVal;
-    int64_t bcTailFillGroup = -1;
     auto padding = op.getPadding();
     if (padding.has_value()) {
       TypedAttr padAttr = rewriter.getZeroAttr(memRefElementType);
@@ -1299,39 +1043,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             bcTailFillEligible = true;
         }
       }
-      // [TAIL-FILL-BC][v-dyn] dynamic vector defer. The static gate above
-      // rejects these loads twice over (runtime sizes, runtime offsets),
-      // and the tile is too small for its byte/stride gates anyway. A 1D
-      // integer tile is a position vector: it never feeds a dot (2D
-      // operands) or a meaningful transposition, and its fill is a few
-      // hundred bytes. Coverage is exact: fill [0, start) + copy
-      // [start, end) + fill [end, padded) == the legacy whole-buffer fill
-      // + copy. The end value is peeled out of the checked size
-      // expression so the suffix strip starts at the same SSA the sync
-      // solver recovers as the copy's end (identity disjointness proof);
-      // a size shape we cannot peel (the useGmStart branch) stays legacy.
-      bool bcVectorCandidate = false;
-      Value startVal, endVal;
-      if (!bcTailFillEligible && boundarySizes.size() == 1 &&
-          dstOffsets.size() == 1 && boundaryCheck.size() == 1 &&
-          boundaryCheck[0] == 0 && isa<Value>(dstOffsets[0]) &&
-          !getConstantIntValue(boundarySizes[0]).has_value()) {
-        auto bcTy = dyn_cast<MemRefType>(allocOp.getType());
-        if (bcTy && bcTy.getRank() == 1 &&
-            isa<IntegerType>(bcTy.getElementType())) {
-          startVal = cast<Value>(dstOffsets[0]);
-          endVal = bcPeelCheckedEnd(boundarySizes[0], startVal);
-          bcVectorCandidate = static_cast<bool>(endVal);
-        }
-      }
       if (bcTailFillEligible) {
-        deferredBoundaryTailFill = padVal;
-      } else if (bcVectorCandidate) {
-        bcVectorTailFill = true;
-        bcCheckedStartVal = startVal;
-        bcCheckedEndVal = endVal;
-        Operation *allocDef = allocOp.getDefiningOp();
-        bcTailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
         deferredBoundaryTailFill = padVal;
       } else {
         fillTensorWithOtherForMaskScenario(padVal, allocOp, boundarySizes,
@@ -1342,28 +1054,13 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
         ptr, srcOffsets, boundarySizes, loc, rewriter);
     auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
         allocOp, dstOffsets, boundarySizes, loc, rewriter);
-    if (bcTailFillGroup >= 0) {
-      // [TAIL-FILL-BC][v-dyn] tag the copy as the defer group's prefix,
-      // same contract as the mask path.
-      dstSubview->setAttr(kTailFillGroupAttr,
-                          rewriter.getI64IntegerAttr(bcTailFillGroup));
-      dstSubview->setAttr(kPrefixCopyAttr, rewriter.getUnitAttr());
-    }
     auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, dstSubview);
     propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                rewriter);
     // [TAIL-FILL-BC] strip fills AFTER the copy
     if (deferredBoundaryTailFill) {
-      if (bcVectorTailFill) {
-        // [TAIL-FILL-BC][v-dyn] two-sided dynamic strips: fill [0, start)
-        // and [end, padded) around the copy's [start, end).
-        emitDynamicBoundaryStrips(rewriter, loc, deferredBoundaryTailFill,
-                                  allocOp, bcCheckedStartVal,
-                                  bcCheckedEndVal, bcTailFillGroup);
-      } else {
-        fillTailWithOtherForMaskScenario(deferredBoundaryTailFill, allocOp,
-                                         boundarySizes, rewriter);
-      }
+      fillTailWithOtherForMaskScenario(deferredBoundaryTailFill, allocOp,
+                                       boundarySizes, rewriter);
     }
     if (mayImplicitTransposeWithLastAxis) {
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
