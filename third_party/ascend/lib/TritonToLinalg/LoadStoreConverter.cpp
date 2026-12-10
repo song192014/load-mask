@@ -373,6 +373,50 @@ static bool isAnchoredOffsetForTensorFill(Value off) {
   return false;
 }
 
+// [TENSOR-FILL-BC] Explicit switch (default off): the rank-1 boundaryCheck
+// tensor-space tail fill changes the lowering shape (copy-first plus a
+// tensor-space padding fill) and may affect any rank-1 BC load whose dst
+// window is anchored, so keep it opt-in and run it only on the target arm.
+static bool bcTensorFillEnabled() {
+  const char *e = std::getenv("TRITON_BC_TENSOR_FILL");
+  return e && e[0] == '1';
+}
+
+// [TENSOR-FILL-BC] True when `ptr` is an scf.for region iter arg whose init
+// traces back to a triton::MakeTensorPtrOp: the load advances a block pointer
+// inside the loop (FA k_attn form) rather than reading a loop-invariant one
+// (FA q_attn form). The runtime dst-offset guard in the lowering makes the
+// anchor proof unnecessary for this case, so the switch can target k_attn
+// without touching q_attn.
+static bool isLoopCarriedMakeTensorPtr(Value ptr) {
+  auto blkArg = dyn_cast<BlockArgument>(ptr);
+  if (!blkArg)
+    return false;
+  auto forOp = dyn_cast<scf::ForOp>(blkArg.getOwner()->getParentOp());
+  if (!forOp)
+    return false;
+  ArrayRef<BlockArgument> iterArgs = forOp.getRegionIterArgs();
+  size_t argIdx = iterArgs.size();
+  for (size_t i = 0; i < iterArgs.size(); ++i) {
+    if (iterArgs[i] == blkArg) {
+      argIdx = i;
+      break;
+    }
+  }
+  if (argIdx == iterArgs.size())
+    return false;
+  Value init = forOp->getOperand(3 + argIdx);
+  for (int i = 0; i < 4 && init; ++i) {
+    if (init.getDefiningOp<triton::MakeTensorPtrOp>())
+      return true;
+    auto castOp = init.getDefiningOp<UnrealizedConversionCastOp>();
+    if (!castOp)
+      break;
+    init = castOp.getOperand(0);
+  }
+  return false;
+}
+
 // [TENSOR-FILL-BC] Copy has already written [0, valid) into localMem. Build
 //   %t   = bufferization.to_tensor %localMem
 //   %out = scf.if %valid < %padded -> tensor<N>
@@ -390,7 +434,7 @@ static bool isAnchoredOffsetForTensorFill(Value off) {
 //   can clobber it.
 static Value emitBCTensorTailFill(RankedTensorType tensorType, Value localMem,
                                   Value other, ArrayRef<OpFoldResult> maskDim,
-                                  const Location &loc,
+                                  Value dstOff, const Location &loc,
                                   ConversionPatternRewriter &rewriter) {
   assert(tensorType.getRank() == 1 && "BC tensor tail fill is rank-1 only");
   const int64_t padded = tensorType.getShape().back();
@@ -410,6 +454,16 @@ static Value emitBCTensorTailFill(RankedTensorType tensorType, Value localMem,
       rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(padded));
   Value needFill = rewriter.create<arith::CmpIOp>(
       loc, arith::CmpIPredicate::slt, validVal, paddedVal);
+  // [TENSOR-FILL-BC] When the runtime dst window is not provably anchored at
+  // 0, only fill the tail in the anchored case; dst != 0 is covered by the
+  // conditional whole-buffer fill emitted before the copy.
+  if (dstOff) {
+    Value zero =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(0));
+    Value anchored = rewriter.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::eq, dstOff, zero);
+    needFill = rewriter.create<arith::AndIOp>(loc, needFill, anchored);
+  }
 
   Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
                                                        localMem, true, true);
@@ -1434,6 +1488,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     Value deferredBoundaryTailFill;
     Value bcDeferredTensorFillOther; // [TENSOR-FILL-BC] non-null => single
                                      // tensor-space tail fill after the copy
+    Value bcTensorFillDstOff;        // [TENSOR-FILL-BC] runtime dst == 0 guard
     auto padding = op.getPadding();
     if (padding.has_value()) {
       TypedAttr padAttr = rewriter.getZeroAttr(memRefElementType);
@@ -1447,23 +1502,50 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       }
       auto padVal = rewriter.create<arith::ConstantOp>(loc, padAttr);
 
-      // [TENSOR-FILL-BC] Default-on (no env gate): copy-first + single
-      // tensor-space tail fill for rank-1 boundaryCheck loads whose dst
-      // window is provably anchored at 0 (see isAnchoredOffsetForTensorFill):
-      // the runtime dst offset min(max(0-off, 0), size) is identically 0,
-      // so the copy lands at [0, valid) and the padding is exactly the
-      // single tail [valid, padded), filled in tensor space after the copy.
-      // Everything else keeps the existing lowering unchanged.
+      // [TENSOR-FILL-BC] Explicit switch (default off), two forms:
+      //   1. anchored block ptr (existing analysis): dst window is provably
+      //      0, so the copy lands at [0, valid) and the padding is the single
+      //      tail [valid, padded), filled in tensor space after the copy;
+      //   2. loop-carried block ptr advanced inside the loop (FA k_attn):
+      //      no static anchor proof is available, so emit a runtime
+      //      dst == 0 guard and keep the legacy whole-buffer fill for
+      //      dst != 0. q_attn (loop-invariant ptr) keeps its lowering.
+      // Everything outside the switch keeps the existing lowering unchanged.
       auto bcAllocDefOp = allocOp.getDefiningOp<memref::AllocOp>();
       auto bcMakeTensorPtrOp =
           op.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
-      const bool bcTensorFillEligible =
-          bcAllocDefOp && bcMakeTensorPtrOp && boundaryCheck.size() == 1 &&
+      const bool bcTensorFillBaseOk =
+          bcTensorFillEnabled() && bcAllocDefOp && boundaryCheck.size() == 1 &&
           cast<MemRefType>(bcAllocDefOp.getType()).hasStaticShape() &&
-          cast<MemRefType>(bcAllocDefOp.getType()).getRank() == 1 &&
+          cast<MemRefType>(bcAllocDefOp.getType()).getRank() == 1;
+      const bool bcTensorFillEligible =
+          bcTensorFillBaseOk && bcMakeTensorPtrOp &&
           llvm::all_of(bcMakeTensorPtrOp.getOffsets(), [](Value off) {
             return isAnchoredOffsetForTensorFill(off);
           });
+      // Runtime dst guard (dynamic/loop-carried form only): null when the dst
+      // window is provably anchored at 0 (constant 0). Otherwise the tail fill
+      // is gated on dst == 0 and the dst != 0 case is covered by a conditional
+      // whole-buffer fill. Compute this lazily so the switch-off path adds no
+      // IR (not even a dead index_cast).
+      const bool bcDynTensorFillBase =
+          bcTensorFillBaseOk && !bcTensorFillEligible &&
+          isLoopCarriedMakeTensorPtr(op.getPtr());
+      Value bcDstOff;
+      bool bcDstOffConstNonZero = false;
+      if (bcDynTensorFillBase && dstOffsets.size() == 1 &&
+          !isConstantIntValue(dstOffsets[0], 0)) {
+        if (auto v = dstOffsets[0].dyn_cast<Value>()) {
+          bcDstOff = v;
+          if (!bcDstOff.getType().isIndex())
+            bcDstOff = rewriter.create<arith::IndexCastOp>(
+                loc, rewriter.getIndexType(), bcDstOff);
+        } else {
+          bcDstOffConstNonZero = true;
+        }
+      }
+      const bool bcDynTensorFillEligible =
+          bcDynTensorFillBase && !bcDstOffConstNonZero;
       // [TAIL-FILL-BC] boundaryCheck path: defer fill when eligible
       bool bcTailFillEligible = false;
       {
@@ -1488,6 +1570,25 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       if (bcTensorFillEligible) {
         // [TENSOR-FILL-BC] defer the padding fill to after the copy.
         bcDeferredTensorFillOther = padVal;
+      } else if (bcDynTensorFillEligible) {
+        // [TENSOR-FILL-BC] dynamic (loop-carried) form: defer the tail fill
+        // to after the copy, but only when the runtime dst window is at 0;
+        // keep the legacy whole-buffer fill for the dst != 0 case.
+        bcDeferredTensorFillOther = padVal;
+        bcTensorFillDstOff = bcDstOff;
+        if (bcDstOff) {
+          Value zero = rewriter.create<arith::ConstantOp>(
+              loc, rewriter.getIndexAttr(0));
+          Value notAnchored = rewriter.create<arith::CmpIOp>(
+              loc, arith::CmpIPredicate::ne, bcDstOff, zero);
+          auto ifOp = rewriter.create<scf::IfOp>(loc, notAnchored);
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+          rewriter.create<linalg::FillOp>(loc, ValueRange{padVal},
+                                          ValueRange{allocOp});
+          ifOp->setAttr(rewriter.getStringAttr("hivm.unlikely_condition"),
+                        UnitAttr::get(rewriter.getContext()));
+        }
       } else if (bcTailFillEligible) {
         deferredBoundaryTailFill = padVal;
       } else {
@@ -1516,8 +1617,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       // [TENSOR-FILL-BC] copy already happened above; fill the single tail
       // [valid, padded) in tensor space, guarded by the non-full check.
       Value filled = emitBCTensorTailFill(
-          tensorType, allocOp, bcDeferredTensorFillOther, boundarySizes, loc,
-          rewriter);
+          tensorType, allocOp, bcDeferredTensorFillOther, boundarySizes,
+          bcTensorFillDstOff, loc, rewriter);
       propagateWasBoolToInt8Attr(op.getOperation(), filled.getDefiningOp(),
                                  rewriter);
       if (mayImplicitTransposeWithLastAxis) {
