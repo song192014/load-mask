@@ -327,6 +327,120 @@ static RankedTensorType slType(RankedTensorType t, ArrayRef<OpFoldResult> sizes)
   return RankedTensorType::get(shape, t.getElementType());
 }
 
+// [TENSOR-FILL-BC] True when `off` can never move the boundaryCheck dst
+// window off its zero anchor: the legacy dst offset
+// min(max(0 - off, 0), size) is identically 0 when `off` is constant 0, or
+// when it is a loop-carried tracker whose init is constant 0 and whose yield
+// is addi(tracker, positive-constant step). The discrete-mask lowering
+// rebases sliding-window positions into exactly that tracker form
+// (position = init + n * step >= 0), so the padding is the single tail
+// [valid, padded) and a tensor-space fill after the copy is sound.
+static bool isAnchoredOffsetForTensorFill(Value off) {
+  if (mlir::isConstantIntValue(off, 0))
+    return true;
+  auto blkArg = dyn_cast<BlockArgument>(off);
+  if (!blkArg)
+    return false;
+  auto forOp = dyn_cast<scf::ForOp>(blkArg.getOwner()->getParentOp());
+  if (!forOp)
+    return false;
+  ArrayRef<BlockArgument> iterArgs = forOp.getRegionIterArgs();
+  size_t argIdx = iterArgs.size();
+  for (size_t i = 0; i < iterArgs.size(); ++i) {
+    if (iterArgs[i] == blkArg) {
+      argIdx = i;
+      break;
+    }
+  }
+  if (argIdx == iterArgs.size())
+    return false;
+  if (!mlir::isConstantIntValue(forOp->getOperand(3 + argIdx), 0))
+    return false;
+  auto yield = dyn_cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+  if (!yield || yield.getNumOperands() <= argIdx)
+    return false;
+  auto addOp = yield.getOperand(argIdx).getDefiningOp<arith::AddIOp>();
+  if (!addOp)
+    return false;
+  Value step = addOp.getLhs() == off ? addOp.getRhs()
+                                     : (addOp.getRhs() == off ? addOp.getLhs()
+                                                              : Value{});
+  if (!step)
+    return false;
+  if (auto constOp = step.getDefiningOp<arith::ConstantOp>())
+    if (auto intAttr = dyn_cast<IntegerAttr>(constOp.getValue()))
+      return intAttr.getInt() > 0;
+  return false;
+}
+
+// [TENSOR-FILL-BC] Copy has already written [0, valid) into localMem. Build
+//   %t   = bufferization.to_tensor %localMem
+//   %out = scf.if %valid < %padded -> tensor<N>
+//     then: %sl  = tensor.extract_slice %t[%valid][%padded-%valid][1]
+//           %f   = linalg.fill ins(%other) outs(%sl)
+//           %r   = tensor.insert_slice %f into %t[%valid][%padded-%valid][1]
+//           scf.yield %r
+//     else: scf.yield %t
+//   and return %out (the caller replaces the load with it, propagates the
+//   was_bool_to_int8 tag and the implicit-transpose mark). Rank-1 only: the
+//   gate guarantees a single checked axis on a rank-1 static alloc, so the
+//   padding is exactly the single tail [valid, padded). The fill region is
+//   disjoint from the copy region [0, valid) and the SSA value chain orders
+//   it after the copy and before every consumer, so no scheduler reorder
+//   can clobber it.
+static Value emitBCTensorTailFill(RankedTensorType tensorType, Value localMem,
+                                  Value other, ArrayRef<OpFoldResult> maskDim,
+                                  const Location &loc,
+                                  ConversionPatternRewriter &rewriter) {
+  assert(tensorType.getRank() == 1 && "BC tensor tail fill is rank-1 only");
+  const int64_t padded = tensorType.getShape().back();
+
+  // valid size of the last dim (may be a constant attribute or a value).
+  Value validVal;
+  if (isa<Attribute>(maskDim.back())) {
+    validVal = rewriter.create<arith::ConstantOp>(
+        loc, cast<IntegerAttr>(cast<Attribute>(maskDim.back())));
+  } else {
+    validVal = cast<Value>(maskDim.back());
+  }
+  if (!validVal.getType().isIndex())
+    validVal = rewriter.create<arith::IndexCastOp>(
+        loc, rewriter.getIndexType(), validVal);
+  Value paddedVal =
+      rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(padded));
+  Value needFill = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::slt, validVal, paddedVal);
+
+  Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
+                                                       localMem, true, true);
+  auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needFill,
+                                         /*withElseRegion=*/true);
+  // then region: extract_slice [valid, padded) -> fill -> insert_slice
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+    Value tailSz = rewriter.create<arith::SubIOp>(loc, paddedVal, validVal);
+    SmallVector<OpFoldResult> padOffs{validVal};
+    SmallVector<OpFoldResult> padSizes{tailSz};
+    SmallVector<OpFoldResult> padStrides{rewriter.getIndexAttr(1)};
+    auto sl = rewriter.create<tensor::ExtractSliceOp>(
+        loc, slType(tensorType, padSizes), t, padOffs, padSizes, padStrides);
+    auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                                  ValueRange{sl.getResult()});
+    auto ins = rewriter.create<tensor::InsertSliceOp>(
+        loc, filled.getResult(0), t, padOffs, padSizes, padStrides);
+    rewriter.create<scf::YieldOp>(loc, ins.getResult());
+  }
+  // else region: yield t
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+    rewriter.create<scf::YieldOp>(loc, t);
+  }
+  ifOp->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
+  return ifOp.getResult(0);
+}
+
 // [TENSOR-FILL]
 
 LogicalResult LoadConverter::toTensorAndReplaceWithTensorFill(
@@ -1318,6 +1432,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                         boundarySizes);
     }
     Value deferredBoundaryTailFill;
+    Value bcDeferredTensorFillOther; // [TENSOR-FILL-BC] non-null => single
+                                     // tensor-space tail fill after the copy
     auto padding = op.getPadding();
     if (padding.has_value()) {
       TypedAttr padAttr = rewriter.getZeroAttr(memRefElementType);
@@ -1331,6 +1447,23 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       }
       auto padVal = rewriter.create<arith::ConstantOp>(loc, padAttr);
 
+      // [TENSOR-FILL-BC] Default-on (no env gate): copy-first + single
+      // tensor-space tail fill for rank-1 boundaryCheck loads whose dst
+      // window is provably anchored at 0 (see isAnchoredOffsetForTensorFill):
+      // the runtime dst offset min(max(0-off, 0), size) is identically 0,
+      // so the copy lands at [0, valid) and the padding is exactly the
+      // single tail [valid, padded), filled in tensor space after the copy.
+      // Everything else keeps the existing lowering unchanged.
+      auto bcAllocDefOp = allocOp.getDefiningOp<memref::AllocOp>();
+      auto bcMakeTensorPtrOp =
+          op.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
+      const bool bcTensorFillEligible =
+          bcAllocDefOp && bcMakeTensorPtrOp && boundaryCheck.size() == 1 &&
+          cast<MemRefType>(bcAllocDefOp.getType()).hasStaticShape() &&
+          cast<MemRefType>(bcAllocDefOp.getType()).getRank() == 1 &&
+          llvm::all_of(bcMakeTensorPtrOp.getOffsets(), [](Value off) {
+            return isAnchoredOffsetForTensorFill(off);
+          });
       // [TAIL-FILL-BC] boundaryCheck path: defer fill when eligible
       bool bcTailFillEligible = false;
       {
@@ -1352,7 +1485,10 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             bcTailFillEligible = true;
         }
       }
-      if (bcTailFillEligible) {
+      if (bcTensorFillEligible) {
+        // [TENSOR-FILL-BC] defer the padding fill to after the copy.
+        bcDeferredTensorFillOther = padVal;
+      } else if (bcTailFillEligible) {
         deferredBoundaryTailFill = padVal;
       } else {
         fillTensorWithOtherForMaskScenario(padVal, allocOp, boundarySizes,
@@ -1375,6 +1511,22 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
                       UnitAttr::get(rewriter.getContext()));
+    }
+    if (bcDeferredTensorFillOther) {
+      // [TENSOR-FILL-BC] copy already happened above; fill the single tail
+      // [valid, padded) in tensor space, guarded by the non-full check.
+      Value filled = emitBCTensorTailFill(
+          tensorType, allocOp, bcDeferredTensorFillOther, boundarySizes, loc,
+          rewriter);
+      propagateWasBoolToInt8Attr(op.getOperation(), filled.getDefiningOp(),
+                                 rewriter);
+      if (mayImplicitTransposeWithLastAxis) {
+        auto markOp = rewriter.create<annotation::MarkOp>(loc, filled);
+        markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
+                        UnitAttr::get(rewriter.getContext()));
+      }
+      rewriter.replaceOp(op, filled);
+      return success();
     }
     return this->toTensorAndReplace(op, tensorType, allocOp,
                                     mayImplicitTransposeWithLastAxis, loc,
