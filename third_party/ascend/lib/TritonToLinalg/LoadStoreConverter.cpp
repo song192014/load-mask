@@ -78,6 +78,52 @@ const std::string MayImplicitTransposeWithLastAxisTAG =
     "MayImplicitTransposeWithLastAxis";
 static constexpr llvm::StringLiteral kAlreadySyncAttr = "already_sync";
 
+// [TENSOR-FILL-BC] True when `off` can never move the boundaryCheck dst
+// window off its zero anchor: the legacy dst offset
+// min(max(0 - off, 0), size) is identically 0 when `off` is constant 0, or
+// when it is a loop-carried tracker whose init is constant 0 and whose yield
+// is addi(tracker, positive-constant step). The discrete-mask lowering
+// rebases sliding-window positions into exactly that tracker form
+// (position = init + n * step >= 0), so the padding is the single tail
+// [valid, padded) and a tensor-space fill after the copy is sound.
+static bool isAnchoredOffsetForTensorFill(Value off) {
+  if (mlir::isConstantIntValue(off, 0))
+    return true;
+  auto blkArg = dyn_cast<BlockArgument>(off);
+  if (!blkArg)
+    return false;
+  auto forOp = dyn_cast<scf::ForOp>(blkArg.getOwner()->getParentOp());
+  if (!forOp)
+    return false;
+  ArrayRef<BlockArgument> iterArgs = forOp.getRegionIterArgs();
+  size_t argIdx = iterArgs.size();
+  for (size_t i = 0; i < iterArgs.size(); ++i) {
+    if (iterArgs[i] == blkArg) {
+      argIdx = i;
+      break;
+    }
+  }
+  if (argIdx == iterArgs.size())
+    return false;
+  if (!mlir::isConstantIntValue(forOp->getOperand(3 + argIdx), 0))
+    return false;
+  auto yield = dyn_cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+  if (!yield || yield.getNumOperands() <= argIdx)
+    return false;
+  auto addOp = yield.getOperand(argIdx).getDefiningOp<arith::AddIOp>();
+  if (!addOp)
+    return false;
+  Value step = addOp.getLhs() == off ? addOp.getRhs()
+                                     : (addOp.getRhs() == off ? addOp.getLhs()
+                                                              : Value{});
+  if (!step)
+    return false;
+  if (auto constOp = step.getDefiningOp<arith::ConstantOp>())
+    if (auto intAttr = dyn_cast<IntegerAttr>(constOp.getValue()))
+      return intAttr.getInt() > 0;
+  return false;
+}
+
 // During dialect conversion the adaptor may expose the converted memref
 // directly, while a failed rewrite later leaves a one-input, one-output UCC in
 // the diagnostic IR. Accept both representations, but only for the canonical
@@ -701,12 +747,35 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     SmallVector<OpFoldResult> srcOffsets(boundarySizes.size(),
                                          rewriter.getIndexAttr(0));
     SmallVector<OpFoldResult> dstOffsets;
+
+    // [TENSOR-FILL-BC] TRITON_TENSOR_FILL=1: copy-first + tensor-space
+    // padding-only fill for 1D boundaryCheck loads whose dst window is
+    // provably anchored at 0 (see isAnchoredOffsetForTensorFill). Everything
+    // else keeps the legacy whole-buffer fill -> copy overwrites lowering.
+    const bool forceTensorFill = [] {
+      const char *e = std::getenv("TRITON_TENSOR_FILL");
+      return e && e[0] == '1';
+    }();
+    auto allocDefOp = allocOp.getDefiningOp<memref::AllocOp>();
+    const bool bcTensorFillEligible =
+        forceTensorFill && makeTensorPtrOp && padding.has_value() &&
+        allocDefOp && boundaryCheck.size() == 1 &&
+        cast<MemRefType>(allocDefOp.getType()).hasStaticShape() &&
+        cast<MemRefType>(allocDefOp.getType()).getRank() == 1 &&
+        llvm::all_of(makeTensorPtrOp.getOffsets(),
+                     [](Value off) { return isAnchoredOffsetForTensorFill(off); });
+    Value bcDeferredFillOther;
     if (makeTensorPtrOp) {
       auto zeroVal = rewriter.createOrFold<arith::ConstantOp>(
           loc, rewriter.getI32IntegerAttr(0));
       for (auto [idx, offVal] : llvm::enumerate(makeTensorPtrOp.getOffsets())) {
         if (llvm::find(boundaryCheck, idx) == boundaryCheck.end()) {
           dstOffsets.push_back(srcOffsets[idx]);
+          continue;
+        }
+        if (bcTensorFillEligible) {
+          // Window is provably [0, valid): dst offset 0, sizes unchanged.
+          dstOffsets.push_back(rewriter.getIndexAttr(0));
           continue;
         }
         Value offset =
@@ -741,8 +810,13 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       }
       auto padVal = rewriter.create<arith::ConstantOp>(loc, padAttr);
 
-      fillTensorWithOtherForMaskScenario(padVal, allocOp, boundarySizes,
-                                         rewriter);
+      if (bcTensorFillEligible) {
+        // [TENSOR-FILL-BC] defer the padding fill to after the copy.
+        bcDeferredFillOther = padVal;
+      } else {
+        fillTensorWithOtherForMaskScenario(padVal, allocOp, boundarySizes,
+                                           rewriter);
+      }
     }
     auto srcSubView = mlir::ConverterUtils::makeSubViewOp(
         ptr, srcOffsets, boundarySizes, loc, rewriter);
@@ -755,6 +829,13 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
                       UnitAttr::get(rewriter.getContext()));
+    }
+    if (bcDeferredFillOther) {
+      // [TENSOR-FILL-BC] copy already happened above; fill the single tail
+      // [valid, padded) in tensor space, guarded by the non-full check.
+      return this->toTensorAndReplaceWithTensorFill(
+          op, tensorType, allocOp, bcDeferredFillOther, boundarySizes,
+          mayImplicitTransposeWithLastAxis, loc, rewriter);
     }
     return this->toTensorAndReplace(op, tensorType, allocOp,
                                     mayImplicitTransposeWithLastAxis, loc,
