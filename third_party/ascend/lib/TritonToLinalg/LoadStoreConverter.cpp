@@ -382,14 +382,15 @@ static bool bcTensorFillEnabled() {
   return e && e[0] == '1';
 }
 
-// [TENSOR-FILL-BC] True when `ptr` is an scf.for region iter arg whose init
-// traces back to a triton::MakeTensorPtrOp: the load advances a block pointer
-// inside the loop (FA k_attn form) rather than reading a loop-invariant one
-// (FA q_attn form). The runtime dst-offset guard in the lowering makes the
-// anchor proof unnecessary for this case, so the switch can target k_attn
-// without touching q_attn.
-static bool isLoopCarriedMakeTensorPtr(Value ptr) {
-  auto blkArg = dyn_cast<BlockArgument>(ptr);
+// [TENSOR-FILL-BC] True when `off` is a loop-carried integer offset tracker:
+// an scf.for region iter arg whose yield is addi(tracker, step). The discrete
+// mask / pointer-descriptor rebuild turns FA's k_attn sliding window into
+// exactly this form (make_tensor_ptr offset = tracker, init = start_m*64 >= 0,
+// yield = addi(+, 128)), while q_attn keeps a loop-invariant offset. The
+// runtime dst-offset guard makes the sign/anchor proof unnecessary, so the
+// switch can target k_attn without touching q_attn.
+static bool isLoopCarriedOffsetTracker(Value off) {
+  auto blkArg = dyn_cast<BlockArgument>(off);
   if (!blkArg)
     return false;
   auto forOp = dyn_cast<scf::ForOp>(blkArg.getOwner()->getParentOp());
@@ -405,16 +406,13 @@ static bool isLoopCarriedMakeTensorPtr(Value ptr) {
   }
   if (argIdx == iterArgs.size())
     return false;
-  Value init = forOp->getOperand(3 + argIdx);
-  for (int i = 0; i < 4 && init; ++i) {
-    if (init.getDefiningOp<triton::MakeTensorPtrOp>())
-      return true;
-    auto castOp = init.getDefiningOp<UnrealizedConversionCastOp>();
-    if (!castOp)
-      break;
-    init = castOp.getOperand(0);
-  }
-  return false;
+  auto yield = dyn_cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+  if (!yield || yield.getNumOperands() <= argIdx)
+    return false;
+  auto addOp = yield.getOperand(argIdx).getDefiningOp<arith::AddIOp>();
+  if (!addOp)
+    return false;
+  return addOp.getLhs() == blkArg || addOp.getRhs() == blkArg;
 }
 
 // [TENSOR-FILL-BC] Copy has already written [0, valid) into localMem. Build
@@ -1506,10 +1504,10 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       //   1. anchored block ptr (existing analysis): dst window is provably
       //      0, so the copy lands at [0, valid) and the padding is the single
       //      tail [valid, padded), filled in tensor space after the copy;
-      //   2. loop-carried block ptr advanced inside the loop (FA k_attn):
-      //      no static anchor proof is available, so emit a runtime
+      //   2. single make_tensor_ptr offset that is a loop-carried integer
+      //      tracker (FA k_attn): no static anchor proof, so emit a runtime
       //      dst == 0 guard and keep the legacy whole-buffer fill for
-      //      dst != 0. q_attn (loop-invariant ptr) keeps its lowering.
+      //      dst != 0. q_attn (loop-invariant offset) keeps its lowering.
       // Everything outside the switch keeps the existing lowering unchanged.
       auto bcAllocDefOp = allocOp.getDefiningOp<memref::AllocOp>();
       auto bcMakeTensorPtrOp =
@@ -1529,8 +1527,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       // whole-buffer fill. Compute this lazily so the switch-off path adds no
       // IR (not even a dead index_cast).
       const bool bcDynTensorFillBase =
-          bcTensorFillBaseOk && !bcTensorFillEligible &&
-          isLoopCarriedMakeTensorPtr(op.getPtr());
+          bcTensorFillBaseOk && !bcTensorFillEligible && bcMakeTensorPtrOp &&
+          bcMakeTensorPtrOp.getOffsets().size() == 1 &&
+          isLoopCarriedOffsetTracker(bcMakeTensorPtrOp.getOffsets()[0]);
       Value bcDstOff;
       bool bcDstOffConstNonZero = false;
       if (bcDynTensorFillBase && dstOffsets.size() == 1 &&
